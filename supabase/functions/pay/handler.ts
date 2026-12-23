@@ -451,7 +451,7 @@ export async function webhook(req: Request): Promise<Response> {
 }
 
 async function tick(): Promise<Response> {
-  const due = await rpc<{ expired: string[]; auto_refunds: string[]; refunds: { id: string; ref: string }[] }>("pay_due", {});
+  const due = await rpc<{ expired: string[]; open?: string[]; auto_refunds: string[]; refunds: { id: string; ref: string }[] }>("pay_due", {});
   const get = (ref: string) => rpc<Found>("pay_find", { p_app_id: null, p_ref: ref });
   let problems = 0;
   const each = async <T>(list: T[], f: (x: T) => Promise<unknown>) => {
@@ -466,6 +466,7 @@ async function tick(): Promise<Response> {
   };
   await Promise.all([
     each(due.expired, async (r) => refresh(await get(r), "The payment page timed out.")),
+    each(due.open ?? [], async (r) => refresh(await get(r))), // a lost event: Stripe may have the money already
     each(due.auto_refunds, async (r) => giveBack(await get(r))),
     each(due.refunds, async ({ ref }) => {
       const p = await get(ref);
@@ -477,7 +478,7 @@ async function tick(): Promise<Response> {
     }),
   ]);
   const updates = await sendUpdates();
-  return json(200, { ok: true, expired: due.expired.length, auto_refunds: due.auto_refunds.length, refunds: due.refunds.length, updates, problems });
+  return json(200, { ok: true, expired: due.expired.length, open: due.open?.length ?? 0, auto_refunds: due.auto_refunds.length, refunds: due.refunds.length, updates, problems });
 }
 
 const limiter = new RateLimiter();

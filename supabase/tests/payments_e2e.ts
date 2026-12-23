@@ -311,6 +311,20 @@ await minute();
 const full = await req(pay, `pay/${p1.payment_id}`, null, shop.access_key, "GET");
 ok(full.status === "refunded" && full.refunded_amount === 1500 && refundsOf(paid1.payment_intent).length === 2, "the minute job finds it at Stripe and does not refund twice");
 
+// Stripe's event never comes and nobody asks: the minute job finds the money itself
+const quiet = await take({ ...b1, reference: "book-quiet" }, shop.access_key), still = await take({ ...b1, reference: "book-still" }, shop.access_key);
+payOnPage(quiet.pay_url);
+other.length = 0;
+await exec(`update pay.payments set created_at = now() - interval '2 minutes' where ref in ('${quiet.payment_id}', '${still.payment_id}');`);
+const asked = () => stripe.log.filter((l) => l.method === "GET" && l.path.startsWith("/v1/checkout/sessions/")).length;
+await minute();
+ok(other.some((u) => { const x = JSON.parse(u.body); return x.type === "payment.paid" && x.payment.payment_id === quiet.payment_id; }), "a lost event is found within a minute and the app is told");
+const n0 = asked();
+await minute();
+ok(asked() === n0, "Stripe is not asked again within the same minute");
+ok((await sql(`select status from pay.payments where ref = '${still.payment_id}'`)) === "waiting" && !!payOnPage(still.pay_url), "a page that is still open is only looked at, never closed");
+await req(pay, `pay/${still.payment_id}`, null, shop.access_key, "GET");
+
 // time runs out, and money that lands anyway
 const late = await take({ ...b1, reference: "book-late" }, shop.access_key);
 await exec(`update pay.payments set expires_at = now() - interval '1 second' where ref = '${late.payment_id}';`);
