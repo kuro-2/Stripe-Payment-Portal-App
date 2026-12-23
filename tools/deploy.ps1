@@ -8,7 +8,7 @@ Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
   supabase link --project-ref $ProjectRef
   if ($LASTEXITCODE -ne 0) { throw "Could not reach the project. Run: supabase login" }
-  supabase db push
+  supabase db push --remote=$ProjectRef
   if ($LASTEXITCODE -ne 0) { throw "The database was not updated, so nothing else was changed." }
   foreach ($f in @("pay", "demo-shop")) {
     supabase functions deploy $f --project-ref $ProjectRef --no-verify-jwt
