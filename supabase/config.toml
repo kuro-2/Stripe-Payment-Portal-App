@@ -1,0 +1,16 @@
+# Settings for the Supabase CLI. The functions check their own callers (an app's access key, Stripe's
+# signature, a team login or the owner's link), so the gateway's own login check is off for them.
+project_id = "payment-portal"
+
+[db]
+major_version = 17
+
+[auth]
+# only our own team signs in, and we add each person ourselves
+enable_signup = false
+
+[functions.pay]
+verify_jwt = false
+
+[functions.demo-shop]
+verify_jwt = false

@@ -1,0 +1,10 @@
+# secrets: Stripe keys live only in Supabase → Edge Functions → Secrets
+.env
+.env.*
+!.env.example
+# Supabase CLI and local tools
+supabase/.temp/
+supabase/.branches/
+node_modules/
+.claude/
+.DS_Store
