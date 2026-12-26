@@ -354,6 +354,8 @@ await stripeSends("refund.updated", m2.provider_account_id, reD);
 ok((await req(pay, `pay/${dash.payment_id}`, null, shop.access_key, "GET")).refunded_amount === 400, "a refund made in Stripe's own dashboard is noticed");
 await stripeSends("charge.dispute.created", m2.provider_account_id, { id: "dp_1", payment_intent: paidDash.payment_intent, status: "needs_response", reason: "fraudulent", amount: 1500, evidence_details: { due_by: 1800000000 } });
 ok((await admin("home")).attention.disputes.length === 1, "a dispute shows on the admin page");
+await stripeSends("charge.dispute.closed", m2.provider_account_id, { id: "dp_1", payment_intent: paidDash.payment_intent, status: "won", reason: "fraudulent", amount: 1500 });
+ok((await admin("home")).attention.disputes.length === 0, "a dispute that is won no longer asks for an answer");
 ok((await admin("refund", { payment_id: dash.payment_id, amount: 100, request_id: "x1" })).status === "succeeded", "the team can refund from the admin page");
 ok((await admin("payments", { search: "book-dash" })).payments[0].refunded_amount === 500, "the payment list shows it");
 

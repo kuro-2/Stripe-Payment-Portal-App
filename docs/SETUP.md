@@ -14,12 +14,15 @@
    | `STRIPE_TEST_WEBHOOK_SECRET` | `whsec_…` of the webhook below, from the sandbox |
    | `STRIPE_LIVE_KEY`, `STRIPE_LIVE_WEBHOOK_SECRET` | The same two from the live account, when you go live |
 
-   What the restricted key must allow: `v2_account_merchant_write`, `connected_account_read`, and, also for
-   connected accounts, `checkout_session_write`, `charge_write`, `payment_intent_read`.
+   What the restricted key must allow. In your account: Merchant Configuration *write*
+   (`v2_account_merchant_write`) and Accounts *read* (`connected_account_read`). In connected accounts:
+   Checkout Sessions *write*, Charges and Refunds *write*, Payment Intents *read*. Leave those last three on
+   *none* in your account: the portal never needs them there, and the key then can't touch your own billing.
 4. **Webhook**, in Stripe → Webhooks → Add destination → **Connected accounts**, to
    `https://<project>.supabase.co/functions/v1/pay/webhook`, with these events: `checkout.session.completed`,
    `checkout.session.expired`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`,
-   `refund.updated`, `refund.failed`, `charge.dispute.created`, `account.updated`.
+   `refund.updated`, `refund.failed`, `charge.dispute.created`, `charge.dispute.closed`,
+   `account.updated`.
 5. **Close sign-ups.** Supabase → Authentication → Sign In / Providers → turn off *Allow new users to sign up*.
    A stranger's login opens nothing here anyway, because of the next step.
 6. **The team.** Supabase → Authentication → Users → *Add user* (tick *Auto confirm*). Then, in the SQL editor:
