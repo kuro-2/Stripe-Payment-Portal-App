@@ -223,8 +223,21 @@ export async function refresh(p: Found, close: string | null = null): Promise<Fo
 
 const refundStatus = (s: unknown) => (s === "succeeded" ? "succeeded" : s === "failed" || s === "canceled" ? "failed" : "pending");
 
-type RefundRow = { id: string; ref: string; amount_cents: number; status: string; reference: string };
-/** Send one of our refund rows to Stripe. Same row, same key: Stripe can only do it once. */
+type RefundRow = { id: string; ref: string; amount_cents: number; status: string; reference: string; source: string; provider_refund_id: string | null };
+/** Stripe has this refund already: ours with its id, or one made in Stripe itself. It is only ever read back, never made again. */
+const atStripe = (r: Pick<RefundRow, "source" | "provider_refund_id">) => !!r.provider_refund_id || r.source === "PROVIDER";
+
+/** Read a refund Stripe already has and write down where it stands. */
+async function checkRefund(r: RefundRow, x: Row): Promise<Obj> {
+  const s = await stripe<Obj>("GET", `/v1/refunds/${r.provider_refund_id}`, {}, { live: x.live, account: x.provider_account_id });
+  const st = refundStatus(s.status);
+  return await rpc<Obj>("pay_refund_result", { p_refund_id: r.id, p_status: st, p_provider_refund_id: r.provider_refund_id, p_error: st === "failed" ? String(s.failure_reason ?? "Stripe could not refund it.") : null });
+}
+
+/**
+ * Send one of our refund rows to Stripe. Same row, same key: Stripe can only do it once, but it keeps the key
+ * for 24 hours only, so this is only for rows Stripe has never had (see atStripe).
+ */
 async function sendRefund(r: RefundRow, x: Row): Promise<Obj> {
   try {
     const s = await stripe<Obj>("POST", "/v1/refunds", {
@@ -254,7 +267,19 @@ async function refund(appId: string | null, ref: string, b: Obj, source: string,
     p_source: source,
     p_by: by,
   });
-  if (d.refund.status === "pending") return await sendRefund(d.refund, d.payment);
+  if (d.refund.status === "pending" && !atStripe(d.refund)) return await sendRefund(d.refund, d.payment);
+  if (d.refund.status === "pending" && d.refund.provider_refund_id) {
+    try {
+      return await checkRefund(d.refund, d.payment);
+    } catch (e) {
+      // no answer now: it stays pending and the minute job asks again. The try is counted, so a refund Stripe
+      // keeps failing to show backs off to hourly like any other and never holds a place at the front of the queue.
+      const why = e instanceof StripeError ? `${e.message} (${e.requestId ?? "-"})` : errText(e);
+      console.error("pay refund check", why);
+      await rpc("pay_refund_result", { p_refund_id: d.refund.id, p_status: "pending", p_provider_refund_id: d.refund.provider_refund_id, p_error: why })
+        .catch((x) => console.error("pay refund check record", errText(x)));
+    }
+  }
   const p = await rpc<Found>("pay_find", { p_app_id: null, p_ref: ref });
   return { refund_id: d.refund.ref, reference: d.refund.reference, amount: d.refund.amount_cents, status: d.refund.status, error: d.refund.error, payment: shown(p) };
 }
@@ -437,6 +462,7 @@ export async function webhook(req: Request): Promise<Response> {
       const p = await find(null, o.payment_intent);
       if (p?._row) {
         const due = (o.evidence_details as Obj | null)?.due_by;
+        // events can come late and out of order: pay_dispute never lets a closed dispute open again
         await rpc("pay_dispute", { p_ref: p._row.ref, p_dispute: { id: o.id, status: o.status, reason: o.reason, amount: o.amount, due_by: typeof due === "number" ? new Date(due * 1000).toISOString() : null } });
       }
     } else if (ev.type === "account.updated") await syncAccount(ev.account, live);
@@ -468,11 +494,13 @@ async function tick(): Promise<Response> {
     each(due.expired, async (r) => refresh(await get(r), "The payment page timed out.")),
     each(due.open ?? [], async (r) => refresh(await get(r))), // a lost event: Stripe may have the money already
     each(due.auto_refunds, async (r) => giveBack(await get(r))),
-    each(due.refunds, async ({ ref }) => {
+    // once per payment: each pass looks at all of its pending refunds
+    each([...new Set(due.refunds.map((r) => r.ref))], async (ref) => {
       const p = await get(ref);
       await syncRefunds(p); // Stripe may have it already
       const again = await get(ref);
       for (const r of (again.refunds as { reference: string; status: string; amount: number }[])) {
+        // one Stripe never had is sent again with its own key; one Stripe has is only read back
         if (r.status === "pending") await refund(null, ref, { reference: r.reference }, "APP", null);
       }
     }),

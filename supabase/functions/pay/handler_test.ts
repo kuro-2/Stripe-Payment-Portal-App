@@ -3,7 +3,7 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { PayClient, PayError, readUpdate } from "../_shared/pay_client.ts";
 import { compact, formEncode, hasKey, hmacHex, stripe, STRIPE_VERSION, StripeError, verifySignature } from "../_shared/stripe.ts";
-import { DB, installFetch, jsonRes, on, post, rpcRoute } from "../_shared/test_utils.ts";
+import { DB, installFetch, INTERNAL_TOKEN, internalOk, jsonRes, on, post, rpcRoute } from "../_shared/test_utils.ts";
 import { setEnv } from "../_shared/platform.ts";
 import { accountRequest, branding, cleanLook, goodUrl, handler, readAccount, readSession } from "./handler.ts";
 
@@ -122,4 +122,74 @@ Deno.test("the plug: errors keep their code, and updates need the right signatur
   const raw = '{"type":"payment.paid","payment":{}}', t = Math.floor(Date.now() / 1000);
   assertEquals((await readUpdate(raw, `t=${t},v1=${await hmacHex("s", `${t}.${raw}`)}`, "s"))?.type, "payment.paid");
   assertEquals(await readUpdate(raw, `t=${t},v1=${await hmacHex("x", `${t}.${raw}`)}`, "s"), null);
+});
+
+// ---- refunds Stripe already has are only read back, never made again ----------------------------------
+const PAY = "pay_" + "1".repeat(32);
+const payRow = { id: "p1", ref: PAY, app_id: "app1", live: false, reference: "o-1", amount_cents: 1000, currency: "usd", fee_cents: 0, status: "paid", provider_account_id: "acct_test", provider_payment_id: "pi_test" };
+const refundRow = (reference: string, source: string, provider_refund_id: string | null) =>
+  ({ id: `id-${reference}`, ref: `ref_${reference.replace(/\W/g, "")}`, reference, amount_cents: 100, status: "pending", source, provider_refund_id, error: null, attempts: 6 });
+const ROWS: Record<string, ReturnType<typeof refundRow>> = {
+  "provider:re_dash": refundRow("provider:re_dash", "PROVIDER", "re_dash"), // made in Stripe's own dashboard
+  "old": refundRow("old", "APP", "re_old"), // ours, Stripe answered pending more than a day ago
+  "lost": refundRow("lost", "APP", null), // ours, never reached Stripe
+};
+const payFound = () => ({ payment_id: PAY, status: "paid", refunds: Object.values(ROWS).map((r) => ({ refund_id: r.ref, reference: r.reference, amount: 100, status: "pending" })), _row: payRow });
+const STRIPE_ENV = { SUPABASE_URL: DB, SUPABASE_SERVICE_ROLE_KEY: "service-key", STRIPE_TEST_KEY: "rk_test_x" };
+
+Deno.test("the minute job sends a refund to Stripe only when Stripe has never had it", async () => {
+  const results: Record<string, unknown>[] = [];
+  const f = installFetch([
+    internalOk,
+    rpcRoute("pay_due", () => ({ expired: [], auto_refunds: [], refunds: Object.values(ROWS).map((r) => ({ id: r.id, ref: PAY })) })),
+    rpcRoute("pay_find", () => payFound()),
+    rpcRoute("pay_refund_sync", () => ({})),
+    rpcRoute("pay_refund_start", (a) => ({ refund: ROWS[String(a.p_reference)], payment: payRow })),
+    rpcRoute("pay_refund_result", (a) => (results.push(a), { status: a.p_status })),
+    rpcRoute("pay_updates_claim", () => []),
+    on("GET", /api\.stripe\.com\/v1\/refunds\?/, () => jsonRes(200, { data: [] })),
+    on("GET", /api\.stripe\.com\/v1\/refunds\/re_/, (c) => jsonRes(200, { id: c.url.split("/").pop(), status: "succeeded" })),
+    on("POST", /api\.stripe\.com\/v1\/refunds$/, () => jsonRes(200, { id: "re_new", status: "succeeded" })),
+  ]);
+  setEnv(STRIPE_ENV);
+  try {
+    const res = await handler(post(`${DB}/functions/v1/pay/tick`, {}, { "x-internal-token": INTERNAL_TOKEN }));
+    assertEquals([res.status, (await res.json()).problems], [200, 0]);
+    // three pending refunds of one payment, looked at once: only the one Stripe never had is made
+    const made = f.calls.filter((c) => c.method === "POST" && /\/v1\/refunds$/.test(c.url));
+    assertEquals(made.map((c) => c.headers.get("idempotency-key")), ["refund:ref_lost"]);
+    assertEquals(f.count(/\/v1\/refunds\?/, "GET"), 1);
+    const read = f.calls.filter((c) => c.method === "GET" && /\/v1\/refunds\/re_/.test(c.url));
+    assert(read.every((c) => c.headers.get("stripe-account") === "acct_test"), "read back on the restaurant's account");
+    assertEquals(read.map((c) => c.url.split("/").pop()).sort(), ["re_dash", "re_old"]);
+    assertEquals(results.length, 3);
+    // each answer is written to its own row with its own Stripe id
+    for (const r of results) {
+      const want = { "id-provider:re_dash": "re_dash", "id-old": "re_old", "id-lost": "re_new" }[String(r.p_refund_id)];
+      assertEquals(r.p_provider_refund_id, want);
+    }
+  } finally {
+    f.restore();
+  }
+});
+
+Deno.test("an app asking again about a refund Stripe has: read back, never made again, even if Stripe can't answer", async () => {
+  const KEY = "pay_test_" + "0".repeat(48);
+  const f = installFetch([
+    rpcRoute("pay_app_by_key", () => ({ id: "app1", live: false })),
+    rpcRoute("pay_find", () => payFound()),
+    rpcRoute("pay_refund_start", (a) => ({ refund: ROWS[String(a.p_reference)], payment: payRow })),
+    rpcRoute("pay_refund_result", () => { throw new Error("nothing to write"); }),
+    rpcRoute("pay_updates_claim", () => []),
+    on("GET", /api\.stripe\.com\/v1\/refunds\/re_/, () => jsonRes(404, { error: { message: "No such refund", code: "resource_missing" } })),
+    on("POST", /api\.stripe\.com\/v1\/refunds$/, () => jsonRes(200, { id: "re_twice", status: "succeeded" })),
+  ]);
+  setEnv(STRIPE_ENV);
+  try {
+    const res = await handler(post(`${DB}/functions/v1/pay/${PAY}/refund`, { reference: "old" }, { authorization: `Bearer ${KEY}` }));
+    assertEquals([res.status, (await res.json()).status], [200, "pending"]);
+    assertEquals([f.count(/\/v1\/refunds\/re_old$/, "GET"), f.count(/\/v1\/refunds$/, "POST")], [1, 0]);
+  } finally {
+    f.restore();
+  }
 });

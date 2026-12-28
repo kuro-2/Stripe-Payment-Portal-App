@@ -74,6 +74,28 @@ begin
   perform public.pay_refund_sync(x.ref, '[{"id":"re_2","amount":400,"status":"failed","error":"lost_or_stolen_card"}]');
   perform pg_temp.ok((select status = 'paid' and refunded_cents = 600 from pay.payments where id = x.id), 'a refund the bank returns is taken off again');
 
+  -- 5b. a refund keeps the Stripe id it was given: a later answer or a second Stripe refund is never written over it
+  b := public.pay_refund_start(null, x.ref, 100, 'r4', null, 'APP', null);
+  perform public.pay_refund_result((b #>> '{refund,id}')::uuid, 'pending', 're_a', null);
+  perform public.pay_refund_result((b #>> '{refund,id}')::uuid, 'succeeded', 're_b', null);
+  perform pg_temp.ok((select provider_refund_id = 're_a' and status = 'pending' from pay.refunds where id = (b #>> '{refund,id}')::uuid), 'an answer about another refund changes nothing');
+  perform public.pay_refund_sync(x.ref, jsonb_build_array(
+    jsonb_build_object('id', 're_b', 'amount', 100, 'status', 'succeeded', 'refund_ref', b #>> '{refund,ref}'),
+    jsonb_build_object('id', 're_a', 'amount', 100, 'status', 'succeeded', 'refund_ref', b #>> '{refund,ref}')));
+  perform pg_temp.ok((select provider_refund_id = 're_a' and status = 'succeeded' from pay.refunds where id = (b #>> '{refund,id}')::uuid), 'our refund keeps its own Stripe id');
+  perform pg_temp.ok((select source = 'PROVIDER' and amount_cents = 100 from pay.refunds where provider_refund_id = 're_b'), 'the second Stripe refund is its own row');
+  perform pg_temp.ok((select refunded_cents = 800 from pay.payments where id = x.id), 'both are counted');
+  perform public.pay_refund_sync(x.ref, '[{"id":"re_b","amount":100,"status":"succeeded"},{"id":"re_a","amount":100,"status":"succeeded"}]');
+  perform pg_temp.ok((select count(*) = 1 from pay.refunds where provider_refund_id = 're_b') and (select refunded_cents = 800 from pay.payments where id = x.id), 'a second sync adds nothing');
+
+  -- 5c. disputes: an older event never opens a closed dispute again
+  perform public.pay_dispute(x.ref, '{"id":"dp_1","status":"needs_response","amount":1000}');
+  perform public.pay_dispute(x.ref, '{"id":"dp_1","status":"lost","amount":1000}');
+  perform public.pay_dispute(x.ref, '{"id":"dp_1","status":"under_review","amount":1000}');
+  perform pg_temp.ok((select dispute ->> 'status' = 'lost' from pay.payments where id = x.id), 'lost stays lost');
+  perform public.pay_dispute(x.ref, '{"id":"dp_2","status":"needs_response","amount":200}');
+  perform pg_temp.ok((select dispute ->> 'id' = 'dp_2' from pay.payments where id = x.id), 'a new dispute is still written');
+
   -- 6. the owner link: email needed, five tries
   perform public.pay_admin_owner_link('t', (a ->> 'id')::uuid, pay.sha256('tok'));
   for i in 1..5 loop perform public.pay_owner_open('tok', 'wrong@x.test'); end loop;
